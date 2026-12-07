@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "kb-import.py"
@@ -34,6 +35,63 @@ def flatten(value):
 
 
 class XArticleImportTest(unittest.TestCase):
+    def fallback_args(self):
+        return SimpleNamespace(title="", excerpt="", source_url="", source_site="", source_author="", allow_private_url=False)
+
+    def test_imports_structured_article_with_inline_media(self):
+        article = {
+            "title": "Example article",
+            "content": {
+                "blocks": [
+                    {"type": "header-one", "text": "Chapter"},
+                    {"type": "unstyled", "text": "Before image."},
+                    {"type": "atomic", "entityRanges": [{"key": 0}]},
+                    {"type": "unstyled", "text": "After image. <script>"},
+                    {"type": "ordered-list-item", "text": "First"},
+                    {"type": "ordered-list-item", "text": "Second"},
+                ],
+                "entityMap": [{"key": "0", "value": {"data": {"mediaItems": [{"mediaId": "123"}]}}}],
+            },
+            "media_entities": [{"media_id": "123", "media_info": {"original_img_url": "https://pbs.twimg.com/media/example.jpg"}}],
+        }
+        response = {"code": 200, "tweet": {"id": "1234567890", "text": "https://t.co/example", "author": {"name": "Example", "screen_name": "example"}, "article": article}}
+        with patch.object(KB_IMPORT, "fetch_json", return_value=response):
+            result = KB_IMPORT.content_from_x_fallback("https://x.com/example/status/1234567890", self.fallback_args())
+        body = result["content"]
+        self.assertEqual(result["title"], "Example article")
+        self.assertIn("<h2>Chapter</h2>", body)
+        self.assertLess(body.index("Before image."), body.index("<img"))
+        self.assertLess(body.index("<img"), body.index("After image."))
+        self.assertEqual(body.count("<img"), 1)
+        self.assertIn("&lt;script&gt;", body)
+        self.assertIn("<ol><li>First</li><li>Second</li></ol>", body)
+        self.assertNotIn("https://t.co/example", body)
+
+    def test_falls_back_when_native_result_contains_only_a_link(self):
+        empty = {"excerpt": "https://t.co/example", "content": "<p>https://t.co/example</p>"}
+        full = {"excerpt": "Full article text", "content": "<p>Full article text</p>"}
+        with patch.object(KB_IMPORT, "content_from_x_api", return_value=empty), patch.object(KB_IMPORT, "content_from_x_fallback", return_value=full) as fallback:
+            result = KB_IMPORT.content_from_url("https://x.com/example/status/1234567890", self.fallback_args())
+        self.assertIs(result, full)
+        fallback.assert_called_once()
+
+    def test_rejects_link_only_results_from_all_sources(self):
+        empty = {"excerpt": "https://t.co/example", "content": "<p>https://t.co/example</p>"}
+        with patch.object(KB_IMPORT, "content_from_x_api", return_value=empty), patch.object(KB_IMPORT, "content_from_x_fallback", return_value=empty), patch.object(KB_IMPORT, "content_from_x_stream", return_value=empty), patch.object(KB_IMPORT, "content_from_x_page", return_value=empty), patch.object(KB_IMPORT, "content_from_x_oembed", return_value=empty), patch.object(KB_IMPORT, "fetch_html") as generic_fetch:
+            with self.assertRaisesRegex(ValueError, "未创建空文章"):
+                KB_IMPORT.content_from_url("https://x.com/example/status/1234567890", self.fallback_args())
+        generic_fetch.assert_not_called()
+
+    def test_rejects_fallback_response_for_a_different_tweet(self):
+        with patch.object(KB_IMPORT, "fetch_json", return_value={"code": 200, "tweet": {"id": "999"}}):
+            with self.assertRaisesRegex(ValueError, "requested tweet"):
+                KB_IMPORT.content_from_x_fallback("https://x.com/example/status/1234567890", self.fallback_args())
+
+    def test_keeps_media_only_tweets(self):
+        tweet = {"legacy": {"full_text": "", "extended_entities": {"media": [{"media_url_https": "https://pbs.twimg.com/media/example.jpg"}]}}}
+        result = KB_IMPORT.content_from_x_tweet(tweet, "https://x.com/example/status/1234567890", self.fallback_args())
+        self.assertIn("<img", result["content"])
+
     def test_extracts_and_formats_full_text_from_x_stream(self):
         source = (
             '$R[1]={__id:"article",__typename:"ArticleEntity",'

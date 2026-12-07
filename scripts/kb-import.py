@@ -1307,7 +1307,16 @@ def x_legacy_text(tweet: dict, media_items: list[dict]) -> str:
 
 
 def x_article_text(article: dict) -> str:
-    return clean_text_preserve_breaks(str(article.get("plain_text") or ""))
+    text = str(article.get("plain_text") or "")
+    if not text.strip():
+        content = article.get("content") or {}
+        blocks = (content.get("blocks") or []) if isinstance(content, dict) else []
+        text = "\n\n".join(
+            str(block.get("text") or "")
+            for block in blocks
+            if isinstance(block, dict) and block.get("type") != "atomic"
+        )
+    return clean_text_preserve_breaks(text)
 
 
 def x_article_title(article: dict) -> str:
@@ -1340,11 +1349,72 @@ def figure_html_for_media(media: dict, fallback_alt: str = "X 配图") -> str:
     return f'<figure><img src="{media_url_attr}" alt="{alt_attr}">{caption_html}</figure>'
 
 
-def content_from_x_api(url: str, args: argparse.Namespace) -> dict:
-    tweet_id = x_status_id(url)
-    if not tweet_id:
-        raise ValueError("X status URL has no tweet ID")
-    tweet = fetch_x_tweet_result(tweet_id)
+def x_structured_article_html(article: dict, media_items: list[dict]) -> str:
+    content = article.get("content") or {}
+    blocks = content.get("blocks") if isinstance(content, dict) else None
+    if not isinstance(blocks, list) or not blocks:
+        return x_article_text_to_html(x_article_text(article), media_items)
+
+    entities = content.get("entityMap") or {}
+    if isinstance(entities, list):
+        entities = {str(item["key"]): item.get("value") or {} for item in entities if isinstance(item, dict) and "key" in item}
+    media_by_id = {str(media.get("media_id") or media.get("id") or ""): media for media in media_items}
+    pieces: list[str] = []
+    lines: list[str] = []
+    used: set[str] = set()
+    list_tag = ""
+    list_items: list[str] = []
+
+    def flush_list() -> None:
+        if list_items:
+            pieces.append(f"<{list_tag}>" + "".join(list_items) + f"</{list_tag}>")
+            list_items.clear()
+
+    def flush() -> None:
+        if lines:
+            pieces.append(x_article_text_to_html("\n\n".join(lines), []))
+            lines.clear()
+
+    def add_media(media: dict) -> None:
+        identity = x_api_video_url(media) or x_api_media_url(media)
+        if identity and identity not in used:
+            pieces.append(figure_html_for_media(media))
+            used.add(identity)
+
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        text = str(block.get("text") or "")
+        if kind in {"unordered-list-item", "ordered-list-item"}:
+            flush()
+            tag = "ul" if kind == "unordered-list-item" else "ol"
+            if tag != list_tag:
+                flush_list()
+            list_tag = tag
+            list_items.append(f"<li>{linkify_escaped_text(html.escape(text))}</li>")
+            continue
+        flush_list()
+        if kind == "atomic":
+            flush()
+            for reference in block.get("entityRanges") or []:
+                entity = entities.get(str(reference.get("key")), {})
+                for item in (entity.get("data") or {}).get("mediaItems") or []:
+                    add_media(media_by_id.get(str(item.get("mediaId")), {}))
+        elif kind in {"header-one", "header-two", "header-three", "blockquote", "code-block"}:
+            flush()
+            tag = {"header-one": "h2", "header-two": "h3", "header-three": "h4", "blockquote": "blockquote", "code-block": "pre"}[kind]
+            pieces.append(f"<{tag}>{html.escape(text)}</{tag}>")
+        else:
+            lines.append(text)
+    flush_list()
+    flush()
+    for media in media_items:
+        add_media(media)
+    return "\n".join(piece for piece in pieces if piece)
+
+
+def content_from_x_tweet(tweet: dict, url: str, args: argparse.Namespace) -> dict:
     author_label, _screen_name, author_url = x_user_identity(tweet)
     article = x_article_result(tweet)
     media_items = x_api_media_items(tweet, article if article else None)
@@ -1352,7 +1422,9 @@ def content_from_x_api(url: str, args: argparse.Namespace) -> dict:
     if article:
         title = x_article_title(article) or args.title
         text = x_article_text(article)
-        source_text = text or x_legacy_text(tweet, media_items)
+        if text_is_url_only(text):
+            raise ValueError("X article did not expose its full text")
+        source_text = text
         content_title = title if title_should_use_remote(args.title) and title else (args.title or title or f"{author_label} on X")
     else:
         note_text = x_note_text(tweet)
@@ -1364,13 +1436,14 @@ def content_from_x_api(url: str, args: argparse.Namespace) -> dict:
     pieces = []
     if source_text:
         if article:
-            pieces.append(x_article_text_to_html(source_text, media_items))
+            pieces.append(x_structured_article_html(article, media_items))
         else:
             pieces.append("<blockquote>" + text_with_links_to_html(source_text) + "</blockquote>")
-            for media in media_items:
-                figure = figure_html_for_media(media)
-                if figure:
-                    pieces.append(figure)
+    if not article:
+        for media in media_items:
+            figure = figure_html_for_media(media)
+            if figure:
+                pieces.append(figure)
     if author_label:
         if author_url:
             safe_author_url = html.escape(author_url, quote=True)
@@ -1390,6 +1463,38 @@ def content_from_x_api(url: str, args: argparse.Namespace) -> dict:
         "source_author": args.source_author or author_label,
         "base_url": url,
     }
+
+
+def content_from_x_api(url: str, args: argparse.Namespace) -> dict:
+    tweet_id = x_status_id(url)
+    if not tweet_id:
+        raise ValueError("X status URL has no tweet ID")
+    return content_from_x_tweet(fetch_x_tweet_result(tweet_id), url, args)
+
+
+def content_from_x_fallback(url: str, args: argparse.Namespace) -> dict:
+    tweet_id = x_status_id(url)
+    data = fetch_json(f"https://api.fxtwitter.com/status/{tweet_id}", max_bytes=MAX_HTML_BYTES)
+    tweet = data.get("tweet")
+    if data.get("code") != 200 or not isinstance(tweet, dict) or str(tweet.get("id")) != tweet_id:
+        raise ValueError("X fallback did not return the requested tweet")
+    author = tweet.get("author") or {}
+    article = tweet.get("article") or {}
+    normalized = {
+        "core": {"user_results": {"result": {"core": author}}},
+        "legacy": {
+            "full_text": tweet.get("text") or "",
+            "extended_entities": {"media": (tweet.get("media") or {}).get("all") or []},
+        },
+        "article": {"article_results": {"result": article}},
+    }
+    for media in normalized["legacy"]["extended_entities"]["media"]:
+        if media.get("type") == "photo":
+            media["media_url_https"] = media.get("url") or ""
+        elif media.get("type") in {"video", "gif"}:
+            media["media_url_https"] = media.get("thumbnail_url") or ""
+            media["video_info"] = {"variants": [{"content_type": "video/mp4", "url": media.get("url") or ""}]}
+    return content_from_x_tweet(normalized, url, args)
 
 
 def fetch_x_page_html(url: str, allow_private: bool = False) -> tuple[str, str]:
@@ -2562,22 +2667,15 @@ def content_from_url(url: str, args: argparse.Namespace) -> dict:
         return content_from_medisearch(url, args)
 
     if is_x_status_url(url):
-        try:
-            return content_from_x_api(url, args)
-        except (OSError, ValueError, error.URLError, error.HTTPError, json.JSONDecodeError):
-            pass
-        try:
-            return content_from_x_stream(url, args)
-        except (OSError, ValueError, error.URLError, error.HTTPError, json.JSONDecodeError):
-            pass
-        try:
-            return content_from_x_page(url, args)
-        except (OSError, ValueError, error.URLError, error.HTTPError, json.JSONDecodeError):
-            pass
-        try:
-            return content_from_x_oembed(url, args)
-        except (OSError, ValueError, error.URLError, error.HTTPError, json.JSONDecodeError):
-            pass
+        for importer in (content_from_x_api, content_from_x_fallback, content_from_x_stream, content_from_x_page, content_from_x_oembed):
+            try:
+                imported = importer(url, args)
+                if text_is_url_only(imported.get("excerpt") or "") and not re.search(r"<(?:img|video)\b", imported["content"], re.I):
+                    continue
+                return imported
+            except (OSError, ValueError, error.URLError, error.HTTPError, json.JSONDecodeError):
+                pass
+        raise ValueError("未能获取 X 正文或媒体，未创建空文章。请稍后重试，或分享复制的正文。")
 
     source, final_url = fetch_html(url, args.allow_private_url)
     meta = parse_metadata(source)
